@@ -6,6 +6,7 @@ on:
       - '.github/workflows/notubiz-whisper-20261203.yml'
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: notubiz-whisper-20261203
   cancel-in-progress: false
@@ -31,10 +32,9 @@ jobs:
           set -euo pipefail
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
           python3 -m venv "$RUNNER_TEMP/whisper-venv"
-          "$RUNNER_TEMP/whisper-venv/bin/python" -m pip install --disable-pip-version-check 'psycopg[binary]==3.2.6' 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'huggingface_hub==0.29.3'
+          "$RUNNER_TEMP/whisper-venv/bin/python" -m pip install --disable-pip-version-check 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'huggingface_hub==0.29.3'
       - name: Transcribe public source and write private timestamped chunks
         env:
-          DATABASE_URL: ${{ secrets.ALMERE_DATABASE_URL }}
           EVENT_ID: ${{ matrix.event_id }}
           MEDIA_ID: ${{ matrix.media_id }}
           MEDIA_FILE: ${{ matrix.file }}
@@ -46,8 +46,7 @@ jobs:
           "$RUNNER_TEMP/whisper-venv/bin/python" - <<'PY'
           import hashlib, json, math, os, subprocess, tempfile, wave
           from pathlib import Path
-          import psycopg
-          from psycopg.types.json import Jsonb
+          import urllib.request, urllib.parse, urllib.error, time
           from faster_whisper import WhisperModel
           from huggingface_hub import snapshot_download
           MODEL = 'Systran/faster-whisper-small'
@@ -59,26 +58,30 @@ jobs:
           SOURCE = f'https://wowza1.notubiz.nl/nbvod/_definst_/Almere/bestanden/S_03.12.26_NC_Almere_{FILE}.mp4/playlist.m3u8'
           RUN = int(os.environ['GITHUB_RUN_ID'])
           ATTEMPT = int(os.environ['GITHUB_RUN_ATTEMPT'])
-          def connect():
-              return psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=15)
-          def permitted(cur, size):
-              cur.execute("select public.storage_work_permit(%s::bigint)", (size,))
-              permit = cur.fetchone()[0]
-              if permit.get('permit_status') != 'ok':
-                  raise RuntimeError('Supabase storage permit denied')
-          try:
-              with connect() as conn, conn.cursor() as cur:
-                  cur.execute("select id from public.vergaderingen where notubiz_meeting_id::text='1426033'")
-                  row = cur.fetchone()
-                  if not row:
-                      raise RuntimeError('Meeting not found')
-                  meeting = row[0]
-                  cur.execute("select has_table_privilege(current_user,'pma_internal.notubiz_whisper_transcripts','INSERT')")
-                  if not cur.fetchone()[0]:
-                      raise RuntimeError('Existing connection has no staging INSERT permission')
-                  permitted(cur, 16777216)
-          except Exception as exc:
-              raise SystemExit('Database preflight failed: '+type(exc).__name__) from None
+          ENDPOINT='https://yfnxuhuxdagomklpgswh.supabase.co/functions/v1/notubiz-whisper-worker-v1'
+          AUDIENCE='almere-notubiz-whisper-v1'
+          def send(p):
+              oidc_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote(AUDIENCE,safe='')
+              token_req=urllib.request.Request(oidc_url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(token_req,timeout=30) as resp:
+                          token=json.load(resp)['value']
+                      req=urllib.request.Request(ENDPOINT,data=json.dumps(p,ensure_ascii=False).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+                      with urllib.request.urlopen(req,timeout=60) as resp:
+                          result=json.load(resp)
+                      if result.get('ok') is True:
+                          return
+                      raise RuntimeError('Worker response not OK')
+                  except urllib.error.HTTPError as exc:
+                      if exc.code<500 or attempt==2:
+                          raise RuntimeError(f'Worker HTTP {exc.code}') from None
+                  except (urllib.error.URLError,TimeoutError):
+                      if attempt==2:
+                          raise RuntimeError('Worker connection failed') from None
+                  time.sleep(2**attempt)
+              raise RuntimeError('Worker connection failed')
+          send(dict(action='preflight',event_id=EVENT))
           print('Database preflight OK', flush=True)
           with tempfile.TemporaryDirectory() as work:
               audio = Path(work)/'source.wav'
@@ -112,12 +115,7 @@ jobs:
                   payload=json.dumps(rows,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
                   if len(payload)>900000:
                       raise RuntimeError('Transcript chunk exceeds storage bound')
-                  with connect() as conn, conn.cursor() as cur:
-                      permitted(cur,max(1048576,len(payload)*8))
-                      cur.execute("""insert into pma_internal.notubiz_whisper_transcripts
-                      (meeting_id,event_id,media_id,source_url,model_id,model_revision,engine_version,run_id,run_attempt,chunk_start_seconds,chunk_end_seconds,audio_duration_seconds,is_last_chunk,audio_sha256,payload_sha256,segments)
-                      values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                      on conflict do nothing""",(meeting,EVENT,MEDIA,SOURCE,MODEL,REV,ENGINE,RUN,ATTEMPT,start,stop,duration,stop==end,audio_hash,hashlib.sha256(payload).hexdigest(),Jsonb(rows)))
+                  send(dict(action='store',event_id=EVENT,start=start,stop=stop,duration=duration,audio_sha=audio_hash,segments_json=payload.decode('utf-8')))
                   print(f'Committed event {EVENT}: {start}-{stop}s, {len(rows)} segments',flush=True)
               print(f'Complete event {EVENT}: {end}s',flush=True)
           PY
