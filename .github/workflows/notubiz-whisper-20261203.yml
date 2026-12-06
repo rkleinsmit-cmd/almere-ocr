@@ -46,8 +46,8 @@ jobs:
               for i,s in enumerate(chosen):
                   b,h=call(dict(action='segment',event_id=event,name=s['name']))
                   orig=int(h['X-Source-Bytes'])
-                  if h.get_content_type()!='video/MP2T' or not b or len(b)%188 or len(b)>=orig:
-                      raise RuntimeError('Invalid or unfiltered TS segment')
+                  if h.get_content_type().lower()!='video/mp2t' or not b or len(b)%188 or len(b)>=orig:
+                      raise RuntimeError(f'Invalid relay segment: type={h.get_content_type()}, bytes={len(b)}, source={orig}, alignment={len(b)%188}')
                   name=f'part{i:05d}.ts'
                   (folder/name).write_bytes(b)
                   playlist.extend([f"#EXTINF:{s['duration']},",name])
@@ -130,7 +130,7 @@ jobs:
                       with urllib.request.urlopen(req,timeout=60) as resp:
                           if binary:
                               data=resp.read(786433)
-                              if resp.headers.get_content_type()!='video/MP2T' or len(data)>786432 or not data or len(data)%188:
+                              if resp.headers.get_content_type().lower()!='video/mp2t' or len(data)>786432 or not data or len(data)%188:
                                   raise RuntimeError('Invalid relay segment')
                               return data, int(resp.headers['X-Source-Bytes'])
                           result=json.load(resp)
