@@ -11,7 +11,61 @@ concurrency:
   group: notubiz-whisper-20261203
   cancel-in-progress: false
 jobs:
+  relay_probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify authorized relay and decode two consecutive source segments
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse, urllib.error, subprocess, tempfile, wave, math
+          from pathlib import Path
+          endpoint='https://yfnxuhuxdagomklpgswh.supabase.co/functions/v1/notubiz-whisper-worker-v1'
+          token_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote('almere-notubiz-whisper-v1',safe='')
+          with urllib.request.urlopen(urllib.request.Request(token_url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}),timeout=30) as resp:
+              token=json.load(resp)['value']
+          def call(payload):
+              req=urllib.request.Request(endpoint,data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+              try:
+                  with urllib.request.urlopen(req,timeout=60) as resp:
+                      return resp.read(),resp.headers
+              except urllib.error.HTTPError as e:
+                  details=e.read(300).decode(errors='replace')
+                  raise RuntimeError(f'Relay HTTP {e.code}: {details}') from None
+          event=1572905
+          manifest=json.loads(call(dict(action='manifest',event_id=event))[0])
+          if not manifest.get('ok') or len(manifest['segments'])<2:
+              raise RuntimeError('No verified segments')
+          print(f"Manifest: {len(manifest['segments'])} segments, {manifest['duration']:.3f}s",flush=True)
+          chosen=manifest['segments'][:2]
+          with tempfile.TemporaryDirectory() as work:
+              folder=Path(work)
+              playlist=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-TARGETDURATION:30','#EXT-X-MEDIA-SEQUENCE:0']
+              for i,s in enumerate(chosen):
+                  b,h=call(dict(action='segment',event_id=event,name=s['name']))
+                  orig=int(h['X-Source-Bytes'])
+                  if h.get_content_type()!='video/MP2T' or not b or len(b)%188 or len(b)>=orig:
+                      raise RuntimeError('Invalid or unfiltered TS segment')
+                  name=f'part{i:05d}.ts'
+                  (folder/name).write_bytes(b)
+                  playlist.extend([f"#EXTINF:{s['duration']},",name])
+                  print(f'Relay source bytes={orig}; audio TS bytes={len(b)}; audio PID={h["X-Audio-Pid"]}',flush=True)
+              playlist.append('#EXT-X-ENDLIST')
+              (folder/'audio.m3u8').write_text('\n'.join(playlist)+'\n')
+              out=folder/'audio.wav'
+              subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y','-i',str(folder/'audio.m3u8'),'-map','0:a:0','-vn','-ac','1','-ar','16000','-af','aresample=async=1:first_pts=0','-c:a','pcm_s16le',str(out)],check=True,timeout=120)
+              with wave.open(str(out),'rb') as f:
+                  secs=f.getnframes()/f.getframerate()
+              expected=sum(s['duration'] for s in chosen)
+              print(f'Decoded audio {secs:.3f}s; manifest {expected:.3f}s',flush=True)
+              if abs(secs-expected)>2:
+                  raise RuntimeError('Audio duration mismatch')
+              print('RELAY_AUDIO_DECODE_OK',flush=True)
+          PY
   transcribe:
+    needs: relay_probe
     runs-on: ubuntu-24.04
     timeout-minutes: 210
     strategy:
@@ -60,22 +114,37 @@ jobs:
           ATTEMPT = int(os.environ['GITHUB_RUN_ATTEMPT'])
           ENDPOINT='https://yfnxuhuxdagomklpgswh.supabase.co/functions/v1/notubiz-whisper-worker-v1'
           AUDIENCE='almere-notubiz-whisper-v1'
-          def send(p):
-              oidc_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote(AUDIENCE,safe='')
-              token_req=urllib.request.Request(oidc_url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          token_cache=None
+          token_until=0
+          def send(p,binary=False):
+              global token_cache,token_until
               for attempt in range(3):
                   try:
-                      with urllib.request.urlopen(token_req,timeout=30) as resp:
-                          token=json.load(resp)['value']
-                      req=urllib.request.Request(ENDPOINT,data=json.dumps(p,ensure_ascii=False).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+                      if token_cache is None or time.monotonic()>=token_until:
+                          oidc_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote(AUDIENCE,safe='')
+                          token_req=urllib.request.Request(oidc_url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+                          with urllib.request.urlopen(token_req,timeout=30) as resp:
+                              token_cache=json.load(resp)['value']
+                          token_until=time.monotonic()+120
+                      req=urllib.request.Request(ENDPOINT,data=json.dumps(p,ensure_ascii=False).encode(),headers={'Authorization':'Bearer '+token_cache,'Content-Type':'application/json'},method='POST')
                       with urllib.request.urlopen(req,timeout=60) as resp:
+                          if binary:
+                              data=resp.read(786433)
+                              if resp.headers.get_content_type()!='video/MP2T' or len(data)>786432 or not data or len(data)%188:
+                                  raise RuntimeError('Invalid relay segment')
+                              return data, int(resp.headers['X-Source-Bytes'])
                           result=json.load(resp)
                       if result.get('ok') is True:
-                          return
+                          return result
                       raise RuntimeError('Worker response not OK')
                   except urllib.error.HTTPError as exc:
-                      if exc.code<500 or attempt==2:
-                          raise RuntimeError(f'Worker HTTP {exc.code}') from None
+                      details=exc.read(300).decode(errors='replace')
+                      if exc.code==401:
+                          token_cache=None
+                      elif exc.code<500 or attempt==2:
+                          raise RuntimeError(f'Worker HTTP {exc.code}: {details}') from None
+                      if attempt==2:
+                          raise RuntimeError(f'Worker HTTP {exc.code}: {details}') from None
                   except (urllib.error.URLError,TimeoutError):
                       if attempt==2:
                           raise RuntimeError('Worker connection failed') from None
@@ -85,12 +154,38 @@ jobs:
           print('Database preflight OK', flush=True)
           with tempfile.TemporaryDirectory() as work:
               audio = Path(work)/'source.wav'
-              subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y','-i',SOURCE,'-map','0:a:0','-vn','-ac','1','-ar','16000','-c:a','pcm_s16le',str(audio)],check=True,timeout=3600)
+              folder=Path(work)
+              manifest=send(dict(action='manifest',event_id=EVENT))
+              listed=manifest['segments']
+              if not listed or len(listed)>2500 or not 0<manifest['duration']<=21600:
+                  raise RuntimeError('Invalid manifest')
+              print(f"Manifest {len(listed)} segments; duration {manifest['duration']:.3f}s",flush=True)
+              playlist=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-TARGETDURATION:30','#EXT-X-MEDIA-SEQUENCE:0']
+              total_bytes=0
+              total_source=0
+              for idx,s in enumerate(listed):
+                  data,orig=send(dict(action='segment',event_id=EVENT,name=s['name']),binary=True)
+                  total_bytes+=len(data)
+                  total_source+=orig
+                  if total_bytes>400000000 or len(data)>=orig:
+                      raise RuntimeError('Relay size cap or missing audio filtering')
+                  name=f'part{idx:05d}.ts'
+                  (folder/name).write_bytes(data)
+                  playlist.extend([f"#EXTINF:{s['duration']},",name])
+                  if (idx+1)%30==0 or idx+1==len(listed):
+                      print(f'Relay event {EVENT}: {idx+1}/{len(listed)} segments; audio bytes={total_bytes}; source bytes={total_source}',flush=True)
+              playlist.append('#EXT-X-ENDLIST')
+              (folder/'audio.m3u8').write_text('\n'.join(playlist)+'\n')
+              subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y','-i',str(folder/'audio.m3u8'),'-map','0:a:0','-vn','-ac','1','-ar','16000','-af','aresample=async=1:first_pts=0','-c:a','pcm_s16le',str(audio)],check=True,timeout=3600)
+              for path in folder.glob('part*.ts'):
+                  path.unlink()
               with audio.open('rb') as f:
                   audio_hash = hashlib.file_digest(f,'sha256').hexdigest()
               with wave.open(str(audio),'rb') as w:
                   rate, nframes = w.getframerate(), w.getnframes()
                   duration = nframes/rate
+              if abs(duration-manifest['duration'])>max(2,manifest['duration']*0.001):
+                  raise RuntimeError(f'Audio coverage mismatch: {duration:.3f}s vs {manifest["duration"]:.3f}s')
               if not 0 < duration <= 21600:
                   raise RuntimeError('Unexpected audio duration')
               print(f'Audio extraction completed; duration={duration:.1f}s',flush=True)
