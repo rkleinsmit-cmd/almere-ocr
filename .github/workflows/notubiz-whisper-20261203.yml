@@ -1,0 +1,123 @@
+name: Notubiz transcriptie 3 december 2026
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/notubiz-whisper-20261203.yml'
+permissions:
+  contents: read
+concurrency:
+  group: notubiz-whisper-20261203
+  cancel-in-progress: false
+jobs:
+  transcribe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - {event_id: 1572905, media_id: 407726, file: Wegingstafel}
+          - {event_id: 1572907, media_id: 407741, file: RAA2}
+          - {event_id: 1572908, media_id: 407765, file: Plenair}
+          - {event_id: 1572913, media_id: 407724, file: RAA}
+          - {event_id: 1572910, media_id: 407740, file: Haven}
+          - {event_id: 1572914, media_id: 407725, file: Stad}
+          - {event_id: 1572906, media_id: 407730, file: Stad2}
+    steps:
+      - name: Install pinned local inference dependencies
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
+          python3 -m venv "$RUNNER_TEMP/whisper-venv"
+          "$RUNNER_TEMP/whisper-venv/bin/python" -m pip install --disable-pip-version-check 'psycopg[binary]==3.2.6' 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'huggingface_hub==0.29.3'
+      - name: Transcribe public source and write private timestamped chunks
+        env:
+          DATABASE_URL: ${{ secrets.ALMERE_DATABASE_URL }}
+          EVENT_ID: ${{ matrix.event_id }}
+          MEDIA_ID: ${{ matrix.media_id }}
+          MEDIA_FILE: ${{ matrix.file }}
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          OMP_NUM_THREADS: '4'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/whisper-venv/bin/python" - <<'PY'
+          import hashlib, json, math, os, subprocess, tempfile, wave
+          from pathlib import Path
+          import psycopg
+          from psycopg.types.json import Jsonb
+          from faster_whisper import WhisperModel
+          from huggingface_hub import snapshot_download
+          MODEL = 'Systran/faster-whisper-small'
+          REV = '536b0662742c02347bc0e980a01041f333bce120'
+          ENGINE = 'faster-whisper 1.1.1 / ctranslate2 4.6.0; CPU int8; nl; beam 5; VAD'
+          EVENT = int(os.environ['EVENT_ID'])
+          MEDIA = int(os.environ['MEDIA_ID'])
+          FILE = os.environ['MEDIA_FILE']
+          SOURCE = f'https://wowza1.notubiz.nl/nbvod/_definst_/Almere/bestanden/S_03.12.26_NC_Almere_{FILE}.mp4/playlist.m3u8'
+          RUN = int(os.environ['GITHUB_RUN_ID'])
+          ATTEMPT = int(os.environ['GITHUB_RUN_ATTEMPT'])
+          def connect():
+              return psycopg.connect(os.environ['DATABASE_URL'], connect_timeout=15)
+          def permitted(cur, size):
+              cur.execute("select public.storage_work_permit(%s::bigint)", (size,))
+              permit = cur.fetchone()[0]
+              if permit.get('permit_status') != 'ok':
+                  raise RuntimeError('Supabase storage permit denied')
+          try:
+              with connect() as conn, conn.cursor() as cur:
+                  cur.execute("select id from public.vergaderingen where notubiz_meeting_id::text='1426033'")
+                  row = cur.fetchone()
+                  if not row:
+                      raise RuntimeError('Meeting not found')
+                  meeting = row[0]
+                  cur.execute("select has_table_privilege(current_user,'pma_internal.notubiz_whisper_transcripts','INSERT')")
+                  if not cur.fetchone()[0]:
+                      raise RuntimeError('Existing connection has no staging INSERT permission')
+                  permitted(cur, 16777216)
+          except Exception as exc:
+              raise SystemExit('Database preflight failed: '+type(exc).__name__) from None
+          print('Database preflight OK', flush=True)
+          with tempfile.TemporaryDirectory() as work:
+              audio = Path(work)/'source.wav'
+              subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y','-i',SOURCE,'-map','0:a:0','-vn','-ac','1','-ar','16000','-c:a','pcm_s16le',str(audio)],check=True,timeout=3600)
+              with audio.open('rb') as f:
+                  audio_hash = hashlib.file_digest(f,'sha256').hexdigest()
+              with wave.open(str(audio),'rb') as w:
+                  rate, nframes = w.getframerate(), w.getnframes()
+                  duration = nframes/rate
+              if not 0 < duration <= 21600:
+                  raise RuntimeError('Unexpected audio duration')
+              print(f'Audio extraction completed; duration={duration:.1f}s',flush=True)
+              model_path = snapshot_download(MODEL,revision=REV,allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.*','preprocessor_config.json'])
+              model = WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=min(os.cpu_count() or 2,4))
+              end = math.ceil(duration)
+              for start in range(0,end,600):
+                  stop = min(start+600,end)
+                  a,b = max(0,start-5),min(duration,stop+5)
+                  clip=Path(work)/'chunk.wav'
+                  with wave.open(str(audio),'rb') as src, wave.open(str(clip),'wb') as dst:
+                      dst.setparams(src.getparams())
+                      src.setpos(int(a*rate))
+                      dst.writeframes(src.readframes(min(nframes-int(a*rate),int(b*rate)-int(a*rate))))
+                  segments,_ = model.transcribe(str(clip),language='nl',beam_size=5,vad_filter=True,condition_on_previous_text=False)
+                  rows=[]
+                  for s in segments:
+                      left,right=max(0,a+s.start),min(duration,a+s.end)
+                      if not start <= (left+right)/2 < stop:
+                          continue
+                      rows.append(dict(start=round(left,3),end=round(right,3),text=s.text.strip(),avg_logprob=round(s.avg_logprob,4),no_speech_prob=round(s.no_speech_prob,4),compression_ratio=round(s.compression_ratio,4)))
+                  payload=json.dumps(rows,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
+                  if len(payload)>900000:
+                      raise RuntimeError('Transcript chunk exceeds storage bound')
+                  with connect() as conn, conn.cursor() as cur:
+                      permitted(cur,max(1048576,len(payload)*8))
+                      cur.execute("""insert into pma_internal.notubiz_whisper_transcripts
+                      (meeting_id,event_id,media_id,source_url,model_id,model_revision,engine_version,run_id,run_attempt,chunk_start_seconds,chunk_end_seconds,audio_duration_seconds,is_last_chunk,audio_sha256,payload_sha256,segments)
+                      values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                      on conflict do nothing""",(meeting,EVENT,MEDIA,SOURCE,MODEL,REV,ENGINE,RUN,ATTEMPT,start,stop,duration,stop==end,audio_hash,hashlib.sha256(payload).hexdigest(),Jsonb(rows)))
+                  print(f'Committed event {EVENT}: {start}-{stop}s, {len(rows)} segments',flush=True)
+              print(f'Complete event {EVENT}: {end}s',flush=True)
+          PY
