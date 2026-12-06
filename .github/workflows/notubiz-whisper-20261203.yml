@@ -11,83 +11,22 @@ concurrency:
   group: notubiz-whisper-20261203
   cancel-in-progress: false
 jobs:
-  relay_probe:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Verify authorized relay and decode two consecutive source segments
-        run: |
-          set -euo pipefail
-          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
-          python3 - <<'PY'
-          import json, os, urllib.request, urllib.parse, urllib.error, subprocess, tempfile, wave, math
-          from pathlib import Path
-          endpoint='https://yfnxuhuxdagomklpgswh.supabase.co/functions/v1/notubiz-whisper-worker-v1'
-          token_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote('almere-notubiz-whisper-v1',safe='')
-          with urllib.request.urlopen(urllib.request.Request(token_url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}),timeout=30) as resp:
-              token=json.load(resp)['value']
-          def call(payload):
-              req=urllib.request.Request(endpoint,data=json.dumps(payload).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
-              try:
-                  with urllib.request.urlopen(req,timeout=60) as resp:
-                      return resp.read(),resp.headers
-              except urllib.error.HTTPError as e:
-                  details=e.read(300).decode(errors='replace')
-                  raise RuntimeError(f'Relay HTTP {e.code}: {details}') from None
-          event=1572905
-          manifest=json.loads(call(dict(action='manifest',event_id=event))[0])
-          if not manifest.get('ok') or len(manifest['segments'])<2:
-              raise RuntimeError('No verified segments')
-          print(f"Manifest: {len(manifest['segments'])} segments, {manifest['duration']:.3f}s",flush=True)
-          chosen=manifest['segments'][:2]
-          with tempfile.TemporaryDirectory() as work:
-              folder=Path(work)
-              playlist=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-TARGETDURATION:30','#EXT-X-MEDIA-SEQUENCE:0']
-              for i,s in enumerate(chosen):
-                  b,h=call(dict(action='segment',event_id=event,name=s['name']))
-                  orig=int(h['X-Source-Bytes'])
-                  if h.get_content_type().lower()!='video/mp2t' or not b or len(b)%188 or len(b)>=orig:
-                      raise RuntimeError(f'Invalid relay segment: type={h.get_content_type()}, bytes={len(b)}, source={orig}, alignment={len(b)%188}')
-                  name=f'part{i:05d}.ts'
-                  (folder/name).write_bytes(b)
-                  playlist.extend([f"#EXTINF:{s['duration']},",name])
-                  print(f'Relay source bytes={orig}; audio TS bytes={len(b)}; audio PID={h["X-Audio-Pid"]}',flush=True)
-              playlist.append('#EXT-X-ENDLIST')
-              (folder/'audio.m3u8').write_text('\n'.join(playlist)+'\n')
-              out=folder/'audio.wav'
-              subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y','-i',str(folder/'audio.m3u8'),'-map','0:a:0','-vn','-ac','1','-ar','16000','-af','aresample=async=1:first_pts=0','-c:a','pcm_s16le',str(out)],check=True,timeout=120)
-              with wave.open(str(out),'rb') as f:
-                  secs=f.getnframes()/f.getframerate()
-              expected=sum(s['duration'] for s in chosen)
-              print(f'Decoded audio {secs:.3f}s; manifest {expected:.3f}s',flush=True)
-              if abs(secs-expected)>2:
-                  raise RuntimeError('Audio duration mismatch')
-              print('RELAY_AUDIO_DECODE_OK',flush=True)
-          PY
-  transcribe:
-    needs: relay_probe
+  pilot:
     runs-on: ubuntu-24.04
     timeout-minutes: 210
     strategy:
-      fail-fast: false
-      max-parallel: 3
       matrix:
         include:
           - {event_id: 1572905, media_id: 407726, file: Wegingstafel}
-          - {event_id: 1572907, media_id: 407741, file: RAA2}
-          - {event_id: 1572908, media_id: 407765, file: Plenair}
-          - {event_id: 1572913, media_id: 407724, file: RAA}
-          - {event_id: 1572910, media_id: 407740, file: Haven}
-          - {event_id: 1572914, media_id: 407725, file: Stad}
-          - {event_id: 1572906, media_id: 407730, file: Stad2}
     steps:
+      - uses: actions/checkout@v4
       - name: Install pinned local inference dependencies
         run: |
           set -euo pipefail
           command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
           python3 -m venv "$RUNNER_TEMP/whisper-venv"
-          "$RUNNER_TEMP/whisper-venv/bin/python" -m pip install --disable-pip-version-check 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'huggingface_hub==0.29.3'
-      - name: Transcribe public source and write private timestamped chunks
+          "$RUNNER_TEMP/whisper-venv/bin/python" -m pip install --disable-pip-version-check 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'huggingface_hub==0.29.3' 'numpy==2.2.6'
+      - name: Decode and transcribe; store private timestamped chunks
         env:
           EVENT_ID: ${{ matrix.event_id }}
           MEDIA_ID: ${{ matrix.media_id }}
@@ -97,120 +36,38 @@ jobs:
           OMP_NUM_THREADS: '4'
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/whisper-venv/bin/python" - <<'PY'
-          import hashlib, json, math, os, subprocess, tempfile, wave
-          from pathlib import Path
-          import urllib.request, urllib.parse, urllib.error, time
-          from faster_whisper import WhisperModel
-          from huggingface_hub import snapshot_download
-          MODEL = 'Systran/faster-whisper-small'
-          REV = '536b0662742c02347bc0e980a01041f333bce120'
-          ENGINE = 'faster-whisper 1.1.1 / ctranslate2 4.6.0; CPU int8; nl; beam 5; VAD'
-          EVENT = int(os.environ['EVENT_ID'])
-          MEDIA = int(os.environ['MEDIA_ID'])
-          FILE = os.environ['MEDIA_FILE']
-          SOURCE = f'https://wowza1.notubiz.nl/nbvod/_definst_/Almere/bestanden/S_03.12.26_NC_Almere_{FILE}.mp4/playlist.m3u8'
-          RUN = int(os.environ['GITHUB_RUN_ID'])
-          ATTEMPT = int(os.environ['GITHUB_RUN_ATTEMPT'])
-          ENDPOINT='https://yfnxuhuxdagomklpgswh.supabase.co/functions/v1/notubiz-whisper-worker-v1'
-          AUDIENCE='almere-notubiz-whisper-v1'
-          token_cache=None
-          token_until=0
-          def send(p,binary=False):
-              global token_cache,token_until
-              for attempt in range(3):
-                  try:
-                      if token_cache is None or time.monotonic()>=token_until:
-                          oidc_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote(AUDIENCE,safe='')
-                          token_req=urllib.request.Request(oidc_url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
-                          with urllib.request.urlopen(token_req,timeout=30) as resp:
-                              token_cache=json.load(resp)['value']
-                          token_until=time.monotonic()+120
-                      req=urllib.request.Request(ENDPOINT,data=json.dumps(p,ensure_ascii=False).encode(),headers={'Authorization':'Bearer '+token_cache,'Content-Type':'application/json'},method='POST')
-                      with urllib.request.urlopen(req,timeout=60) as resp:
-                          if binary:
-                              data=resp.read(786433)
-                              if resp.headers.get_content_type().lower()!='video/mp2t' or len(data)>786432 or not data or len(data)%188:
-                                  raise RuntimeError('Invalid relay segment')
-                              return data, int(resp.headers['X-Source-Bytes'])
-                          result=json.load(resp)
-                      if result.get('ok') is True:
-                          return result
-                      raise RuntimeError('Worker response not OK')
-                  except urllib.error.HTTPError as exc:
-                      details=exc.read(300).decode(errors='replace')
-                      if exc.code==401:
-                          token_cache=None
-                      elif exc.code<500 or attempt==2:
-                          raise RuntimeError(f'Worker HTTP {exc.code}: {details}') from None
-                      if attempt==2:
-                          raise RuntimeError(f'Worker HTTP {exc.code}: {details}') from None
-                  except (urllib.error.URLError,TimeoutError):
-                      if attempt==2:
-                          raise RuntimeError('Worker connection failed') from None
-                  time.sleep(2**attempt)
-              raise RuntimeError('Worker connection failed')
-          send(dict(action='preflight',event_id=EVENT))
-          print('Database preflight OK', flush=True)
-          with tempfile.TemporaryDirectory() as work:
-              audio = Path(work)/'source.wav'
-              folder=Path(work)
-              manifest=send(dict(action='manifest',event_id=EVENT))
-              listed=manifest['segments']
-              if not listed or len(listed)>2500 or not 0<manifest['duration']<=21600:
-                  raise RuntimeError('Invalid manifest')
-              print(f"Manifest {len(listed)} segments; duration {manifest['duration']:.3f}s",flush=True)
-              playlist=['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-TARGETDURATION:30','#EXT-X-MEDIA-SEQUENCE:0']
-              total_bytes=0
-              total_source=0
-              for idx,s in enumerate(listed):
-                  data,orig=send(dict(action='segment',event_id=EVENT,name=s['name']),binary=True)
-                  total_bytes+=len(data)
-                  total_source+=orig
-                  if total_bytes>400000000 or len(data)>=orig:
-                      raise RuntimeError('Relay size cap or missing audio filtering')
-                  name=f'part{idx:05d}.ts'
-                  (folder/name).write_bytes(data)
-                  playlist.extend([f"#EXTINF:{s['duration']},",name])
-                  if (idx+1)%30==0 or idx+1==len(listed):
-                      print(f'Relay event {EVENT}: {idx+1}/{len(listed)} segments; audio bytes={total_bytes}; source bytes={total_source}',flush=True)
-              playlist.append('#EXT-X-ENDLIST')
-              (folder/'audio.m3u8').write_text('\n'.join(playlist)+'\n')
-              subprocess.run(['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y','-i',str(folder/'audio.m3u8'),'-map','0:a:0','-vn','-ac','1','-ar','16000','-af','aresample=async=1:first_pts=0','-c:a','pcm_s16le',str(audio)],check=True,timeout=3600)
-              for path in folder.glob('part*.ts'):
-                  path.unlink()
-              with audio.open('rb') as f:
-                  audio_hash = hashlib.file_digest(f,'sha256').hexdigest()
-              with wave.open(str(audio),'rb') as w:
-                  rate, nframes = w.getframerate(), w.getnframes()
-                  duration = nframes/rate
-              if abs(duration-manifest['duration'])>max(2,manifest['duration']*0.001):
-                  raise RuntimeError(f'Audio coverage mismatch: {duration:.3f}s vs {manifest["duration"]:.3f}s')
-              if not 0 < duration <= 21600:
-                  raise RuntimeError('Unexpected audio duration')
-              print(f'Audio extraction completed; duration={duration:.1f}s',flush=True)
-              model_path = snapshot_download(MODEL,revision=REV,allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.*','preprocessor_config.json'])
-              model = WhisperModel(model_path,device='cpu',compute_type='int8',cpu_threads=min(os.cpu_count() or 2,4))
-              end = math.ceil(duration)
-              for start in range(0,end,600):
-                  stop = min(start+600,end)
-                  a,b = max(0,start-5),min(duration,stop+5)
-                  clip=Path(work)/'chunk.wav'
-                  with wave.open(str(audio),'rb') as src, wave.open(str(clip),'wb') as dst:
-                      dst.setparams(src.getparams())
-                      src.setpos(int(a*rate))
-                      dst.writeframes(src.readframes(min(nframes-int(a*rate),int(b*rate)-int(a*rate))))
-                  segments,_ = model.transcribe(str(clip),language='nl',beam_size=5,vad_filter=True,condition_on_previous_text=False)
-                  rows=[]
-                  for s in segments:
-                      left,right=max(0,a+s.start),min(duration,a+s.end)
-                      if not start <= (left+right)/2 < stop:
-                          continue
-                      rows.append(dict(start=round(left,3),end=round(right,3),text=s.text.strip(),avg_logprob=round(s.avg_logprob,4),no_speech_prob=round(s.no_speech_prob,4),compression_ratio=round(s.compression_ratio,4)))
-                  payload=json.dumps(rows,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
-                  if len(payload)>900000:
-                      raise RuntimeError('Transcript chunk exceeds storage bound')
-                  send(dict(action='store',event_id=EVENT,start=start,stop=stop,duration=duration,audio_sha=audio_hash,segments_json=payload.decode('utf-8')))
-                  print(f'Committed event {EVENT}: {start}-{stop}s, {len(rows)} segments',flush=True)
-              print(f'Complete event {EVENT}: {end}s',flush=True)
-          PY
+          "$RUNNER_TEMP/whisper-venv/bin/python" scripts/transcribe_notubiz_20261203.py
+  transcribe:
+    needs: pilot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - {event_id: 1572907, media_id: 407741, file: RAA2}
+          - {event_id: 1572908, media_id: 407765, file: Plenair}
+          - {event_id: 1572913, media_id: 407724, file: RAA}
+          - {event_id: 1572910, media_id: 407740, file: Haven}
+          - {event_id: 1572914, media_id: 407725, file: Stad}
+          - {event_id: 1572906, media_id: 407730, file: Stad2}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned local inference dependencies
+        run: |
+          set -euo pipefail
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
+          python3 -m venv "$RUNNER_TEMP/whisper-venv"
+          "$RUNNER_TEMP/whisper-venv/bin/python" -m pip install --disable-pip-version-check 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'huggingface_hub==0.29.3' 'numpy==2.2.6'
+      - name: Decode and transcribe; store private timestamped chunks
+        env:
+          EVENT_ID: ${{ matrix.event_id }}
+          MEDIA_ID: ${{ matrix.media_id }}
+          MEDIA_FILE: ${{ matrix.file }}
+          HF_HUB_DISABLE_TELEMETRY: '1'
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          OMP_NUM_THREADS: '4'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/whisper-venv/bin/python" scripts/transcribe_notubiz_20261203.py
