@@ -1,9 +1,11 @@
-name: Notubiz transcriptie 3 december 2026
+name: Notubiz transcriptie recente Politieke Markt
 on:
   workflow_dispatch:
   push:
     paths:
       - '.github/workflows/notubiz-whisper-20261203.yml'
+  schedule:
+    - cron: '17 6,12,18,21 * * *'
 permissions:
   contents: read
   id-token: write
@@ -11,47 +13,49 @@ concurrency:
   group: notubiz-whisper-20261203
   cancel-in-progress: false
 jobs:
-  pilot:
+  discover:
     runs-on: ubuntu-24.04
-    timeout-minutes: 210
-    strategy:
-      matrix:
-        include:
-          - {event_id: 1572905, media_id: 407726, file: Wegingstafel}
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      has_jobs: ${{ steps.select.outputs.has_jobs }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned local inference dependencies
+      - name: Discover verified public Almere recordings
+        id: select
         run: |
           set -euo pipefail
-          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg)
-          python3 -m venv "$RUNNER_TEMP/whisper-venv"
-          "$RUNNER_TEMP/whisper-venv/bin/python" -m pip install --disable-pip-version-check 'faster-whisper==1.1.1' 'ctranslate2==4.6.0' 'huggingface_hub==0.29.3' 'numpy==2.2.6'
-      - name: Decode and transcribe; store private timestamped chunks
-        env:
-          EVENT_ID: ${{ matrix.event_id }}
-          MEDIA_ID: ${{ matrix.media_id }}
-          MEDIA_FILE: ${{ matrix.file }}
-          HF_HUB_DISABLE_TELEMETRY: '1'
-          HF_HUB_DISABLE_PROGRESS_BARS: '1'
-          OMP_NUM_THREADS: '4'
-        run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/whisper-venv/bin/python" scripts/transcribe_notubiz_20261203.py
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse
+          endpoint='https://yfnxuhuxdagomklpgswh.supabase.co/functions/v1/notubiz-whisper-worker-v1'
+          token_url=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']+'&audience='+urllib.parse.quote('almere-notubiz-whisper-v1',safe='')
+          with urllib.request.urlopen(urllib.request.Request(token_url,headers={'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}),timeout=30) as resp:
+              token=json.load(resp)['value']
+          request=urllib.request.Request(endpoint,data=b'{"action":"discover"}',headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},method='POST')
+          with urllib.request.urlopen(request,timeout=120) as resp:
+              result=json.load(resp)
+          jobs=result.get('jobs')
+          if result.get('ok') is not True or not isinstance(jobs,list) or len(jobs)>7:
+              raise RuntimeError('Invalid discovery response')
+          matrix=[]
+          for job in jobs:
+              event=job.get('event_id')
+              if type(event) is not int or not 0<event<10**12 or any(x['event_id']==event for x in matrix):
+                  raise RuntimeError('Invalid or duplicate event')
+              matrix.append({'event_id':event})
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+              print('has_jobs='+('true' if matrix else 'false'),file=out)
+              print('matrix='+json.dumps({'include':matrix},separators=(',',':')),file=out)
+          print('Verified pending recordings:',len(matrix),flush=True)
+          PY
   transcribe:
-    needs: pilot
+    needs: discover
+    if: needs.discover.outputs.has_jobs == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 210
     strategy:
       fail-fast: false
       max-parallel: 3
-      matrix:
-        include:
-          - {event_id: 1572907, media_id: 407741, file: RAA2}
-          - {event_id: 1572908, media_id: 407765, file: Plenair}
-          - {event_id: 1572913, media_id: 407724, file: RAA}
-          - {event_id: 1572910, media_id: 407740, file: Haven}
-          - {event_id: 1572914, media_id: 407725, file: Stad}
-          - {event_id: 1572906, media_id: 407730, file: Stad2}
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned local inference dependencies
@@ -63,8 +67,6 @@ jobs:
       - name: Decode and transcribe; store private timestamped chunks
         env:
           EVENT_ID: ${{ matrix.event_id }}
-          MEDIA_ID: ${{ matrix.media_id }}
-          MEDIA_FILE: ${{ matrix.file }}
           HF_HUB_DISABLE_TELEMETRY: '1'
           HF_HUB_DISABLE_PROGRESS_BARS: '1'
           OMP_NUM_THREADS: '4'
